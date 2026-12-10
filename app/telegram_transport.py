@@ -68,6 +68,10 @@ class TelegramMessageMissing(TelegramError):
     """The target message is definitively unavailable for editing."""
 
 
+class _ConnectFailedError(OSError):
+    """Connection failed before any HTTP request bytes were sent."""
+
+
 class Telegram:
     MIN_REQUEST_INTERVAL = 1.0
     MAX_PENDING_SENDS = 8
@@ -137,6 +141,12 @@ class Telegram:
             reused = self._conn is not None
             if self._conn is None:
                 self._conn = _IPv4HTTPSConnection("api.telegram.org", timeout=self.timeout, context=self._ssl)
+            if self._conn.sock is None:
+                try:
+                    self._conn.connect()
+                except (OSError, http.client.HTTPException):
+                    self._close_connection()
+                    raise _ConnectFailedError("Telegram connection failed before sending") from None
             try:
                 self._conn.request("POST", f"{self._path}/{method}", body=body, headers={
                     "Content-Type": "application/x-www-form-urlencoded",
@@ -172,6 +182,8 @@ class Telegram:
             self._last_request_started = time.monotonic()
             try:
                 status, raw = self._exchange(method, urllib.parse.urlencode(data).encode())
+            except _ConnectFailedError:
+                raise TelegramError("Telegram connection failed before sending", delivery_unknown=False) from None
             except (OSError, ValueError, UnicodeError, http.client.HTTPException):
                 # URLs contain credentials. Never expose exception text or causes.
                 raise TelegramError("Telegram transport failed; delivery status may be unknown", delivery_unknown=(method == "sendMessage")) from None

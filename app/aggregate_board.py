@@ -1,9 +1,12 @@
 """One durable live dashboard, with independent per-trade settlement receipts."""
 import json
+import logging
 import time
 from trade_messages import TradeMessageBoard, UncertainDelivery, identity, same_lifetime
 
+LOG = logging.getLogger("bitget-position-tg")
 RETIRED_TEXT = "<b>📊 BITGET · 旧看板</b>\n此看板已停止更新。"
+SENDING_RECOVERY_SECONDS = 25.0
 
 
 class AggregateTradeMessageBoard(TradeMessageBoard):
@@ -136,9 +139,30 @@ class AggregateTradeMessageBoard(TradeMessageBoard):
             self._aggregate._write(row, snapshot=json.dumps(snapshot), message_id=None, sending=0)
         snapshot = json.loads(row['snapshot'])
         snapshot['positions'] = active
-        self._aggregate._write(row, snapshot=json.dumps(snapshot))
         if active:
+            if not row['message_id']:
+                if row['sending']:
+                    since = snapshot.get('sending_since')
+                    elapsed = None if since is None else (time.time() - float(since))
+                    if fresh or elapsed is None or elapsed >= SENDING_RECOVERY_SECONDS:
+                        LOG.warning(
+                            "Resetting stale %s aggregate board sending lock (fresh=%s, elapsed=%s)",
+                            self.channel, fresh, "unknown" if elapsed is None else f"{elapsed:.1f}s",
+                        )
+                        snapshot.pop('sending_since', None)
+                        self._aggregate._write(row, snapshot=json.dumps(snapshot), sending=0)
+                    else:
+                        self._aggregate._write(row, snapshot=json.dumps(snapshot))
+                if not row['sending']:
+                    snapshot['sending_since'] = time.time()
+                    self._aggregate._write(row, snapshot=json.dumps(snapshot))
+            else:
+                snapshot.pop('sending_since', None)
+                self._aggregate._write(row, snapshot=json.dumps(snapshot))
             self._aggregate._deliver(row, payload)
+            if 'sending_since' in snapshot:
+                snapshot.pop('sending_since', None)
+                self._aggregate._write(row, snapshot=json.dumps(snapshot))
         else:
             # Empty accounts may clear a known board, never create a new blank one.
             confirmed = self._aggregate._confirmed.get(row['trade_key'])
@@ -146,11 +170,19 @@ class AggregateTradeMessageBoard(TradeMessageBoard):
                 self._aggregate._write(row, message_id=confirmed, sending=0)
                 del self._aggregate._confirmed[row['trade_key']]
             if not row['message_id']:
+                if row['sending'] or 'sending_since' in snapshot:
+                    LOG.warning("Clearing %s aggregate board sending lock while flat", self.channel)
+                    snapshot.pop('sending_since', None)
+                    self._aggregate._write(row, snapshot=json.dumps(snapshot), sending=0)
+                else:
+                    self._aggregate._write(row, snapshot=json.dumps(snapshot))
                 self._retire(row)
                 return
             # No positions: remove the board entirely instead of showing an empty one.
             # The next opening then creates a fresh board at the bottom (with a push).
             snapshot = json.loads(row['snapshot'])
+            snapshot['positions'] = {}
+            snapshot.pop('sending_since', None)
             retire = snapshot.get('retire_ids') or []
             if str(row['message_id']) not in [str(x) for x in retire]:
                 retire.append(str(row['message_id']))

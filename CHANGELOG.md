@@ -2,6 +2,15 @@
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。当前版本写在根目录 `VERSION` 与 `app/version.py` 中。
 
+## v1.2.3 — 2026-12-10
+
+### 修复：Telegram 持仓看板网络异常后永久卡死导致开仓无消息
+- 聚合看板（`telegram:aggregate`）在创建消息遇到网络超时/断连后，此前会永久停留在 `sending=1` 状态，导致后续所有开仓都报 `UncertainDelivery` 而不发看板，仅平仓回执正常。
+- 空仓同步时自动清理遗留的 `sending=1` 锁，避免单次网络波动跨交易永久锁死。
+- 同笔持仓期间若遇发送状态未知，超过 25 秒冷却期或出现新开仓时自动解锁并重发聚合看板。
+- `telegram_transport` 区分建连前失败（如 DNS 瞬断、TCP/TLS 连接失败），标记为确定未发送（`delivery_unknown=False`），允许立刻安全重试。
+- 新增 `tests/test_aggregate_board_recovery.py` 覆盖上述恢复场景。
+
 ## v1.2.2 — 2026-11-20
 
 ### 修复：Telegram 限流导致消息长时间发不出
